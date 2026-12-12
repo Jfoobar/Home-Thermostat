@@ -18,12 +18,17 @@
 #endif
 
 // MQTT Topics
-const char* topic_temp   = "rhome/furnace/temp_f";
-const char* topic_state  = "rhome/furnace/heat_state";
-const char* topic_target = "rhome/furnace/set_target";
+const char* topic_temp       = "rhome/furnace/temp_f";
+const char* topic_state      = "rhome/furnace/heat_state";
+const char* topic_target     = "rhome/furnace/set_target";
 const char* topic_target_pub = "rhome/furnace/target_f";   // Status OUT (retained)
+const char* topic_wall_state = "rhome/furnace/wall_stat";  // Status OUT (retained: "ON" / "OFF")
+const char* topic_mode_set   = "rhome/furnace/set_mode";   // Command IN ("auto", "ignore", "wall_only")
+const char* topic_mode_pub   = "rhome/furnace/mode";       // Status OUT (retained)
 
 const int RELAY_PIN = 18;
+const int WALL_STAT_PIN = 27;
+const unsigned long WALL_DEBOUNCE_MS = 150;
 // Set true for physical relay with LOW jumper; false for Wokwi simulator relay
 #if USE_WOKWI_DHT22
   const bool RELAY_ACTIVE_LOW = false;
@@ -35,19 +40,30 @@ const int RELAY_PIN = 18;
 
 float targetTempF = 60.0;
 const float HYSTERESIS = 0.5;
+String controlMode = "auto";
 
 bool heatOn = false;
+bool hasSwitched = false;
+bool wallCalling = false;
+bool rawWallCalling = false;
+unsigned long lastWallEdgeMs = 0;
 unsigned long lastSwitchTime = 0;
 unsigned long lastMqttPub = 0;
 unsigned long lastMqttAttempt = 0;
+unsigned long lastFailsafeLog = 0;
 
 WiFiClient espClient;
 PubSubClient client(espClient);
 Preferences prefs;
 
+bool isValidMode(const String& mode) {
+  return mode == "auto" || mode == "ignore" || mode == "wall_only";
+}
+
 void setRelay(bool turnOn) {
   if (heatOn == turnOn) return;
   heatOn = turnOn;
+  hasSwitched = true;
   lastSwitchTime = millis();
   digitalWrite(RELAY_PIN, (RELAY_ACTIVE_LOW ? !turnOn : turnOn) ? HIGH : LOW);
   Serial.printf("[RELAY] Heat turned %s\n", heatOn ? "ON" : "OFF");
@@ -62,7 +78,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   for (unsigned int i = 0; i < length; i++) {
     msg += (char)payload[i];
   }
-  if (String(topic) == topic_target) {
+  msg.trim();
+
+  String topicStr(topic);
+  if (topicStr == topic_target) {
     float newTarget = msg.toFloat();
     if (newTarget >= 45.0 && newTarget <= 80.0 && abs(newTarget - targetTempF) >= 0.05f) {
       targetTempF = newTarget;
@@ -71,6 +90,20 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       if (client.connected()) {
         client.publish(topic_target_pub, String(targetTempF, 1).c_str(), true);
       }
+    }
+  } else if (topicStr == topic_mode_set) {
+    msg.toLowerCase();
+    if (isValidMode(msg)) {
+      if (msg != controlMode) {
+        controlMode = msg;
+        prefs.putString("mode", controlMode);
+        Serial.printf("[MQTT/NVS] Saved new mode: %s\n", controlMode.c_str());
+      }
+      if (client.connected()) {
+        client.publish(topic_mode_pub, controlMode.c_str(), true);
+      }
+    } else {
+      Serial.printf("[MQTT] Ignored invalid mode '%s' (expected auto, ignore, wall_only)\n", msg.c_str());
     }
   }
 }
@@ -93,7 +126,11 @@ void reconnectMqtt() {
   if (connected) {
     Serial.println("[MQTT] Connected");
     client.subscribe(topic_target);
+    client.subscribe(topic_mode_set);
     client.publish(topic_state, heatOn ? "ON" : "OFF", true);
+    client.publish(topic_target_pub, String(targetTempF, 1).c_str(), true);
+    client.publish(topic_mode_pub, controlMode.c_str(), true);
+    client.publish(topic_wall_state, wallCalling ? "ON" : "OFF", true);
   } else {
     Serial.printf("[MQTT] Failed (rc=%d), retrying in 5s\n", client.state());
   }
@@ -103,10 +140,20 @@ void setup() {
   Serial.begin(115200);
   prefs.begin("furnace", false); // Namespace "furnace", read/write mode
   targetTempF = prefs.getFloat("target_f", 60.0f); // Defaults to 60.0 if unset
-  Serial.printf("[NVS] Loaded target temp: %.1f F\n", targetTempF);
+  controlMode = prefs.getString("mode", "auto");
+  if (!isValidMode(controlMode)) {
+    controlMode = "auto";
+  }
+  Serial.printf("[NVS] Loaded target temp: %.1f F | mode: %s\n", targetTempF, controlMode.c_str());
+
   pinMode(RELAY_PIN, OUTPUT);
   digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW); // Ensure OFF at boot
-  lastSwitchTime = millis() - MIN_SWITCH_MS;
+
+  pinMode(WALL_STAT_PIN, INPUT_PULLUP);
+  wallCalling = (digitalRead(WALL_STAT_PIN) == LOW); // LOW = Honeywell closed switch
+  rawWallCalling = wallCalling;
+  lastWallEdgeMs = millis();
+  Serial.printf("[WALL STAT] Initial state: %s\n", wallCalling ? "CALLING" : "IDLE");
 
   // Watchdog initialization compatible with Arduino-ESP32 2.x and 3.x (pioarduino)
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
@@ -158,6 +205,20 @@ void loop() {
   }
   client.loop();
 
+  // Read and debounce Honeywell X2P dry-contact wall thermostat input
+  bool reading = (digitalRead(WALL_STAT_PIN) == LOW); // LOW = Honeywell closed switch
+  if (reading != rawWallCalling) {
+    rawWallCalling = reading;
+    lastWallEdgeMs = millis();
+  }
+  if (rawWallCalling != wallCalling && (millis() - lastWallEdgeMs >= WALL_DEBOUNCE_MS)) {
+    wallCalling = rawWallCalling;
+    Serial.printf("[WALL STAT] Honeywell is %s\n", wallCalling ? "CALLING" : "IDLE");
+    if (client.connected()) {
+      client.publish(topic_wall_state, wallCalling ? "ON" : "OFF", true);
+    }
+  }
+
 #if USE_WOKWI_DHT22
   float tempF = dht.readTemperature(true);
 #else
@@ -165,29 +226,59 @@ void loop() {
   float tempF = isnan(tempC) ? NAN : (tempC * 1.8f + 32.0f);
 #endif
 
-  // Sensor disconnect / out-of-bounds failsafe
-  if (isnan(tempF) || tempF < 35.0f || tempF > 105.0f) {
-    Serial.println("[FAILSAFE] Invalid sensor reading! Shutting heat OFF.");
-    setRelay(false);
-    delay(2000);
-    return;
+  bool sensorValid = !isnan(tempF) && tempF >= 35.0f && tempF <= 105.0f;
+  if (!sensorValid) {
+    if (lastFailsafeLog == 0 || millis() - lastFailsafeLog >= 10000) {
+      lastFailsafeLog = millis();
+      if (controlMode == "wall_only") {
+        Serial.println("[SENSOR] Invalid reading (ignored in wall_only mode)");
+      } else {
+        Serial.println("[FAILSAFE] Invalid sensor reading! Disabling ESP heat demand.");
+      }
+    }
+  } else {
+    lastFailsafeLog = 0;
   }
 
-  // Hysteresis + anti-short-cycle control
-  if (millis() - lastSwitchTime >= MIN_SWITCH_MS) {
-    if (!heatOn && tempF <= (targetTempF - HYSTERESIS)) {
-      setRelay(true);
-    } else if (heatOn && tempF >= (targetTempF + HYSTERESIS)) {
-      setRelay(false);
-    }
+  // Compute ESP32 SHT31/DHT22 hysteresis demand
+  bool espWantsHeat = false;
+  if (sensorValid) {
+    espWantsHeat = heatOn
+      ? (tempF < (targetTempF + HYSTERESIS))
+      : (tempF <= (targetTempF - HYSTERESIS));
+  }
+
+  // Determine desired heat state based on selected mode
+  bool wantHeat = false;
+  if (controlMode == "ignore") {
+    wantHeat = espWantsHeat;
+  } else if (controlMode == "wall_only") {
+    wantHeat = wallCalling;
+  } else { // "auto" (SHT31 target OR Honeywell backup/boost)
+    wantHeat = espWantsHeat || wallCalling;
+  }
+
+  // Immediate shutoff if sensor fails while ESP is responsible for heat; otherwise obey anti-short-cycle
+  bool sensorFailsafeOff = !sensorValid && (controlMode != "wall_only") && !wantHeat && heatOn;
+  bool canSwitch = !hasSwitched || (millis() - lastSwitchTime >= MIN_SWITCH_MS);
+  if (wantHeat != heatOn && (sensorFailsafeOff || canSwitch)) {
+    setRelay(wantHeat);
   }
 
   // Publish telemetry every 10 seconds
   if (millis() - lastMqttPub >= 10000) {
     lastMqttPub = millis();
-    Serial.printf("Temp: %.1f F | Target: %.1f F | Heat: %s\n", tempF, targetTempF, heatOn ? "ON" : "OFF");
-    if (client.connected()) {
-      client.publish(topic_temp, String(tempF, 1).c_str());
+    if (sensorValid) {
+      Serial.printf("Temp: %.1f F | Target: %.1f F | Mode: %s | Wall: %s | Heat: %s\n",
+                    tempF, targetTempF, controlMode.c_str(),
+                    wallCalling ? "ON" : "OFF", heatOn ? "ON" : "OFF");
+      if (client.connected()) {
+        client.publish(topic_temp, String(tempF, 1).c_str());
+      }
+    } else {
+      Serial.printf("Temp: INVALID | Target: %.1f F | Mode: %s | Wall: %s | Heat: %s\n",
+                    targetTempF, controlMode.c_str(),
+                    wallCalling ? "ON" : "OFF", heatOn ? "ON" : "OFF");
     }
   }
 
