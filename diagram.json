@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "author": "Furnace Controller Test",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "wokwi-relay-module", "id": "relay1", "top": 20, "left": 220, "attrs": {} },
+    { "type": "wokwi-dht22", "id": "dht1", "top": -110, "left": -120, "attrs": { "temperature": "15" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "esp:5V", "relay1:VCC", "red", [ "h0" ] ],
+    [ "esp:GND.1", "relay1:GND", "black", [ "h0" ] ],
+    [ "esp:26", "relay1:IN", "green", [ "h0" ] ],
+    [ "esp:3V3", "dht1:VCC", "red", [ "h0" ] ],
+    [ "esp:GND.2", "dht1:GND", "black", [ "h0" ] ],
+    [ "esp:4", "dht1:SDA", "blue", [ "h0" ] ]
+  ]
+}
