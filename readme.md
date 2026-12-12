@@ -79,7 +79,7 @@ Wiring diagram and connection reference for the ESP32 furnace controller, integr
                                                                   │   │   │  GND  ───┐│    │
 [ HONEYWELL X2P ]                        [ 5V 1-CH RELAY ]        │   │   │  GPIO 21 ┼┼─┐  │
  (Wall Backup @ 55°F)                     (Jumper on LOW)         │   │   │  GPIO 22 ┼┼─┼─┐│
-  ┌──────────────┐                        ┌────────────────┐      │   │   │  GPIO 26 ┼┼─┼─┼┼─┐
+  ┌──────────────┐                        ┌────────────────┐      │   │   │  GPIO 18 ┼┼─┼─┼┼─┐
   │ R ───────────┼──┐                     │ DC+ (VCC) ◄────┼──────┘   │   └──────────┼┼─┼─┼┼─┘
   │ W ───────────┼──┼─┐                   │ DC- (GND) ◄────┼──────────┘              ││ │ ││
   └──────────────┘  │ │                   │ IN        ◄────┼─────────────────────────┼┼─┼─┼┘

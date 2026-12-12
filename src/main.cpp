@@ -18,18 +18,18 @@
 #endif
 
 // MQTT Topics
-const char* topic_temp   = "rhome7232/furnace/temp_f";
-const char* topic_state  = "rhome7232/furnace/heat_state";
-const char* topic_target = "rhome7232/furnace/set_target";
-const char* topic_target_pub = "rhome7232/furnace/target_f";   // Status OUT (retained)
+const char* topic_temp   = "rhome/furnace/temp_f";
+const char* topic_state  = "rhome/furnace/heat_state";
+const char* topic_target = "rhome/furnace/set_target";
+const char* topic_target_pub = "rhome/furnace/target_f";   // Status OUT (retained)
 
-const int RELAY_PIN = 26;
+const int RELAY_PIN = 18;
 // Set true for physical relay with LOW jumper; false for Wokwi simulator relay
 #if USE_WOKWI_DHT22
   const bool RELAY_ACTIVE_LOW = false;
   const unsigned long MIN_SWITCH_MS = 10000; // 10 seconds for quick testing in Wokwi
 #else
-  const bool RELAY_ACTIVE_LOW = false;
+  const bool RELAY_ACTIVE_LOW = false; // Set to true if using a physical relay with LOW jumper
   const unsigned long MIN_SWITCH_MS = 300000; // 5 minutes for real furnace
 #endif 
 
