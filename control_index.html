@@ -301,136 +301,149 @@
   </div>
 
   <script>
-    // Broker configuration matching your OpenWrt setup
-    const BROKER_HOST = window.location.hostname || "192.168.1.1";
-    const BROKER_PORT = 9001;
-    const CLIENT_ID   = "web_thermostat_" + Math.random().toString(16).substring(2, 8);
+  const BROKER_HOST = window.location.hostname || "192.168.1.1";
+  const BROKER_PORT = 9001;
 
-    // Home-Thermostat MQTT Topics
-    const TOPIC_TEMP_F     = "rhome/furnace/temp_f";
-    const TOPIC_HEAT_STATE = "rhome/furnace/heat_state";
-    const TOPIC_TARGET_F   = "rhome/furnace/target_f";
-    const TOPIC_SET_TARGET = "rhome/furnace/set_target";
-    const TOPIC_WALL_STAT  = "rhome/furnace/wall_stat";
-    const TOPIC_MODE       = "rhome/furnace/mode";
-    const TOPIC_SET_MODE   = "rhome/furnace/set_mode";
+  const TOPICS = {
+    temp: "rhome/furnace/temp_f",
+    heatState: "rhome/furnace/heat_state",
+    target: "rhome/furnace/target_f",
+    setTarget: "rhome/furnace/set_target",
+    wallStat: "rhome/furnace/wall_stat",
+    mode: "rhome/furnace/mode",
+    setMode: "rhome/furnace/set_mode"
+  };
 
-    const MODE_DESCRIPTIONS = {
-      auto: "Regulates to ESP32 target OR turns heat ON when Honeywell X2P calls.",
-      ignore: "Ignores Honeywell X2P wall thermostat; uses ESP32 sensor & target only.",
-      wall_only: "Ignores ESP32 target; strictly mirrors Honeywell X2P dry-contact switch."
-    };
+  const MODE_DESCRIPTIONS = {
+    auto: "Regulates using ESP32 target OR turns heat ON when Honeywell X2P calls for heat.",
+    ignore: "Ignores Honeywell X2P completely; regulates solely from ESP32 sensor and target.",
+    wall_only: "Ignores ESP32 sensor and strictly mirrors the Honeywell X2P wall thermostat."
+  };
 
-    let client = null;
-    let isConnected = false;
-    let currentTarget = 60.0;
-    let sendTimer = null;
+  let currentTarget = 60.0;
+  let publishTimer = null;
 
-    function setControlsEnabled(enabled) {
-      document.getElementById("btnDown").disabled = !enabled;
-      document.getElementById("btnUp").disabled = !enabled;
-      document.querySelectorAll(".mode-btn").forEach(btn => btn.disabled = !enabled);
+  const elConn = document.getElementById("connStatus");
+  const elTemp = document.getElementById("currentTemp");
+  const elHeat = document.getElementById("heatBadge");
+  const elWall = document.getElementById("wallBadge");
+  const elTarget = document.getElementById("targetTemp");
+  const elSlider = document.getElementById("targetSlider");
+  const elModeDesc = document.getElementById("modeDesc");
+  const modeButtons = document.querySelectorAll(".mode-btn");
+
+  document.getElementById("brokerInfo").textContent =
+    "Broker: ws://" + BROKER_HOST + ":" + BROKER_PORT;
+
+  const clientId = "web_thermostat_" + Math.random().toString(16).slice(2, 10);
+  const client = new Paho.MQTT.Client(BROKER_HOST, BROKER_PORT, "/mqtt", clientId);
+
+  function setConnectionUI(state, text) {
+    elConn.className = "conn-badge " + state;
+    elConn.textContent = text;
+  }
+
+  function updateTargetUI(val, shouldPublish) {
+    const clamped = Math.min(80.0, Math.max(45.0, parseFloat(val)));
+    currentTarget = Math.round(clamped * 2) / 2;
+    elTarget.textContent = currentTarget.toFixed(1) + "°F";
+    elSlider.value = currentTarget;
+
+    if (shouldPublish) {
+      clearTimeout(publishTimer);
+      publishTimer = setTimeout(function () {
+        publishMessage(TOPICS.setTarget, currentTarget.toFixed(1));
+      }, 250);
     }
+  }
 
-    function updateConnectionUI(connected, text) {
-      isConnected = connected;
-      const dot = document.getElementById("connDot");
-      const label = document.getElementById("connText");
-      dot.classList.toggle("connected", connected);
-      label.textContent = text;
-      setControlsEnabled(connected);
+  function updateModeUI(mode) {
+    const cleanMode = mode.trim().toLowerCase();
+    modeButtons.forEach(function (btn) {
+      btn.classList.toggle("active", btn.dataset.mode === cleanMode);
+    });
+    elModeDesc.textContent = MODE_DESCRIPTIONS[cleanMode] || "Unknown mode: " + mode;
+  }
+
+  function publishMessage(topic, payload) {
+    if (!client.isConnected()) return;
+    const msg = new Paho.MQTT.Message(String(payload));
+    msg.destinationName = topic;
+    msg.qos = 0;
+    msg.retained = false;
+    client.send(msg);
+  }
+
+  client.onConnectionLost = function (resp) {
+    setConnectionUI("disconnected", "Disconnected");
+    if (resp.errorCode !== 0) {
+      console.warn("MQTT connection lost:", resp.errorMessage);
     }
+  };
 
-    function connectMQTT() {
-      client = new Paho.Client(BROKER_HOST, BROKER_PORT, CLIENT_ID);
+  client.onMessageArrived = function (msg) {
+    const topic = msg.destinationName;
+    const payload = msg.payloadString.trim();
 
-      client.onConnectionLost = (responseObject) => {
-        updateConnectionUI(false, "Disconnected");
-        if (responseObject.errorCode !== 0) {
-          console.warn("MQTT connection lost:", responseObject.errorMessage);
-        }
-        setTimeout(connectMQTT, 3000);
-      };
+    if (topic === TOPICS.temp) {
+      const t = parseFloat(payload);
+      elTemp.textContent = isNaN(t) ? "--.-°F" : t.toFixed(1) + "°F";
+    } else if (topic === TOPICS.heatState) {
+      const isOn = payload.toUpperCase() === "ON";
+      elHeat.textContent = "Furnace: " + (isOn ? "ON" : "OFF");
+      elHeat.classList.toggle("heat-on", isOn);
+    } else if (topic === TOPICS.wallStat) {
+      const isOn = payload.toUpperCase() === "ON";
+      elWall.textContent = "Wall Stat: " + (isOn ? "CALLING" : "IDLE");
+      elWall.classList.toggle("wall-on", isOn);
+    } else if (topic === TOPICS.target) {
+      const t = parseFloat(payload);
+      if (!isNaN(t)) updateTargetUI(t, false);
+    } else if (topic === TOPICS.mode) {
+      updateModeUI(payload);
+    }
+  };
 
-      client.onMessageArrived = (message) => {
-        const topic = message.destinationName;
-        const payload = message.payloadString.trim();
+  function connectBroker() {
+    setConnectionUI("", "Connecting...");
+    client.connect({
+      timeout: 5,
+      keepAliveInterval: 30,
+      cleanSession: true,
+      reconnect: true,
+      onSuccess: function () {
+        setConnectionUI("connected", "Connected");
+        client.subscribe("rhome/furnace/#", { qos: 0 });
+      },
+      onFailure: function (err) {
+        setConnectionUI("disconnected", "Retry in 5s...");
+        console.error("MQTT connect failed:", err.errorMessage);
+        setTimeout(connectBroker, 5000);
+      }
+    });
+  }
 
-        switch (topic) {
-          case TOPIC_TEMP_F: {
-            const val = parseFloat(payload);
-            document.getElementById("currentTemp").textContent = isNaN(val) ? "--.-°" : val.toFixed(1) + "°";
-            break;
-          }
-          case TOPIC_TARGET_F: {
-            const val = parseFloat(payload);
-            if (!isNaN(val)) {
-              currentTarget = val;
-              document.getElementById("targetTemp").textContent = currentTarget.toFixed(1) + "°";
-              document.getElementById("pendingHint").textContent = "";
-            }
-break;
-}
-case TOPIC_HEAT_STATE: {
-const isOn = payload.toUpperCase() === "ON";
-const pill = document.getElementById("heatPill");
-const card = document.getElementById("card");
-pill.textContent = "FURNACE: " + (isOn ? "HEATING" : "IDLE");
-pill.classList.toggle("heat-on", isOn);
-card.classList.toggle("heating", isOn);
-break;
-}
-case TOPIC_WALL_STAT: {
-const isOn = payload.toUpperCase() === "ON";
-const pill = document.getElementById("wallPill");
-pill.textContent = "WALL STAT: " + (isOn ? "CALLING" : "OFF");
-pill.classList.toggle("wall-on", isOn);
-break;
-}
-case TOPIC_MODE: {
-const mode = payload.toLowerCase();
-document.querySelectorAll(".mode-btn").forEach(btn => btn.classList.remove("active"));
-const activeBtn = document.getElementById("mode-" + mode);
-if (activeBtn) activeBtn.classList.add("active");
-document.getElementById("modeDesc").textContent = MODE_DESCRIPTIONS[mode] || ("Mode: " + mode);
-break;
-}
-}
-};
-client.connect({
-timeout: 5,
-keepAliveInterval: 30,
-onSuccess: () => {
-updateConnectionUI(true, BROKER_HOST);
-client.subscribe("rhome/furnace/#");
-},
-onFailure: (err) => {
-updateConnectionUI(false, "Retrying...");
-console.error("MQTT connect failed:", err.errorMessage);
-setTimeout(connectMQTT, 3000);
-}
-});
-}
-function adjustTarget(delta) {
-if (!isConnected) return;
-// Clamp between 45.0°F and 80.0°F per firmware limits
-currentTarget = Math.min(80.0, Math.max(45.0, Math.round((currentTarget + delta) * 10) / 10));
-document.getElementById("targetTemp").textContent = currentTarget.toFixed(1) + "°";
-document.getElementById("pendingHint").textContent = "Sending...";
-// Debounce rapid +/- clicks so we don't spam ESP32 NVS flash writes
-clearTimeout(sendTimer);
-sendTimer = setTimeout(() => {
-const msg = new Paho.Message(currentTarget.toFixed(1));
-msg.destinationName = TOPIC_SET_TARGET;
-client.send(msg);
-}, 450);
-}
-function setMode(newMode) {
-if (!isConnected) return;
-const msg = new Paho.Message(newMode);
-msg.destinationName = TOPIC_SET_MODE;
-client.send(msg);
-}
-// Start connection on page load
-connectMQTT();
-  </script>
+  document.getElementById("btnDown").addEventListener("click", function () {
+    updateTargetUI(currentTarget - 0.5, true);
+  });
+
+  document.getElementById("btnUp").addEventListener("click", function () {
+    updateTargetUI(currentTarget + 0.5, true);
+  });
+
+  elSlider.addEventListener("input", function (e) {
+    updateTargetUI(e.target.value, true);
+  });
+
+  modeButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const selected = btn.dataset.mode;
+      updateModeUI(selected);
+      publishMessage(TOPICS.setMode, selected);
+    });
+  });
+
+  connectBroker();
+</script>
+</body>
+</html>
