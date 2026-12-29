@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <Preferences.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
 #include "secrets.h"
 
@@ -25,6 +26,7 @@ const char* topic_target_pub = "rhome/furnace/target_f";   // Status OUT (retain
 const char* topic_wall_state = "rhome/furnace/wall_stat";  // Status OUT (retained: "ON" / "OFF")
 const char* topic_mode_set   = "rhome/furnace/set_mode";   // Command IN ("auto", "ignore", "wall_only")
 const char* topic_mode_pub   = "rhome/furnace/mode";       // Status OUT (retained)
+const char* topic_debug      = "rhome/furnace/debug";      // Debug/boot events OUT
 
 const int RELAY_PIN = 18;
 const int WALL_STAT_PIN = 27;
@@ -51,10 +53,29 @@ unsigned long lastSwitchTime = 0;
 unsigned long lastMqttPub = 0;
 unsigned long lastMqttAttempt = 0;
 unsigned long lastFailsafeLog = 0;
+esp_reset_reason_t bootResetReason = ESP_RST_UNKNOWN;
+bool bootDebugPublished = false;
 
 WiFiClient espClient;
 PubSubClient client(espClient);
 Preferences prefs;
+
+const char* resetReasonToString(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_UNKNOWN:   return "UNKNOWN";
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "OTHER";
+  }
+}
 
 bool isValidMode(const String& mode) {
   return mode == "auto" || mode == "ignore" || mode == "wall_only";
@@ -131,6 +152,16 @@ void reconnectMqtt() {
     client.publish(topic_target_pub, String(targetTempF, 1).c_str(), true);
     client.publish(topic_mode_pub, controlMode.c_str(), true);
     client.publish(topic_wall_state, wallCalling ? "ON" : "OFF", true);
+
+    char debugMsg[64];
+    if (!bootDebugPublished) {
+      bootDebugPublished = true;
+      snprintf(debugMsg, sizeof(debugMsg), "BOOT reason=%d (%s)",
+               (int)bootResetReason, resetReasonToString(bootResetReason));
+    } else {
+      snprintf(debugMsg, sizeof(debugMsg), "MQTT_RECONNECT uptime=%lus", millis() / 1000UL);
+    }
+    client.publish(topic_debug, debugMsg);
   } else {
     Serial.printf("[MQTT] Failed (rc=%d), retrying in 5s\n", client.state());
   }
@@ -138,6 +169,10 @@ void reconnectMqtt() {
 
 void setup() {
   Serial.begin(115200);
+  bootResetReason = esp_reset_reason();
+  Serial.printf("[BOOT] Reset reason: %d (%s)\n",
+                (int)bootResetReason, resetReasonToString(bootResetReason));
+
   prefs.begin("furnace", false); // Namespace "furnace", read/write mode
   targetTempF = prefs.getFloat("target_f", 60.0f); // Defaults to 60.0 if unset
   controlMode = prefs.getString("mode", "auto");
@@ -230,13 +265,22 @@ void loop() {
   if (!sensorValid) {
     if (lastFailsafeLog == 0 || millis() - lastFailsafeLog >= 10000) {
       lastFailsafeLog = millis();
+      char debugMsg[64];
       if (controlMode == "wall_only") {
         Serial.println("[SENSOR] Invalid reading (ignored in wall_only mode)");
+        snprintf(debugMsg, sizeof(debugMsg), "SENSOR invalid (wall_only, tempF=%.1f)", tempF);
       } else {
         Serial.println("[FAILSAFE] Invalid sensor reading! Disabling ESP heat demand.");
+        snprintf(debugMsg, sizeof(debugMsg), "FAILSAFE invalid sensor (tempF=%.1f)", tempF);
+      }
+      if (client.connected()) {
+        client.publish(topic_debug, debugMsg);
       }
     }
   } else {
+    if (lastFailsafeLog != 0 && client.connected()) {
+      client.publish(topic_debug, "SENSOR recovered");
+    }
     lastFailsafeLog = 0;
   }
 
