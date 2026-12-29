@@ -31,6 +31,8 @@ const char* topic_debug      = "rhome/furnace/debug";      // Debug/boot events 
 const int RELAY_PIN = 18;
 const int WALL_STAT_PIN = 27;
 const unsigned long WALL_DEBOUNCE_MS = 150;
+const int SENSOR_FAIL_THRESHOLD = 25; // ~5 seconds (25 loops * 200ms) before tripping failsafe
+
 // Set true for physical relay with LOW jumper; false for Wokwi simulator relay
 #if USE_WOKWI_DHT22
   const bool RELAY_ACTIVE_LOW = false;
@@ -48,6 +50,10 @@ bool heatOn = false;
 bool hasSwitched = false;
 bool wallCalling = false;
 bool rawWallCalling = false;
+float lastGoodTempF = NAN;
+int consecutiveSensorFails = 0;
+bool sensorInFailsafe = false;
+
 unsigned long lastWallEdgeMs = 0;
 unsigned long lastSwitchTime = 0;
 unsigned long lastMqttPub = 0;
@@ -81,6 +87,29 @@ bool isValidMode(const String& mode) {
   return mode == "auto" || mode == "ignore" || mode == "wall_only";
 }
 
+float readTemperatureF() {
+#if USE_WOKWI_DHT22
+  return dht.readTemperature(true);
+#else
+  for (int attempt = 0; attempt < 3; attempt++) {
+    float tempC = sht31.readTemperature();
+    if (!isnan(tempC)) {
+      float f = tempC * 1.8f + 32.0f;
+      if (f >= 35.0f && f <= 105.0f) {
+        return f;
+      }
+    }
+    delay(15); // Brief pause to let transient I2C/EMI noise clear
+  }
+  // Re-initialize I2C bus if all 3 attempts failed
+  Wire.begin(21, 22);
+  Wire.setClock(50000);
+  Wire.setTimeOut(50);
+  sht31.begin(0x44);
+  return NAN;
+#endif
+}
+
 void setRelay(bool turnOn) {
   if (heatOn == turnOn) return;
   heatOn = turnOn;
@@ -91,6 +120,7 @@ void setRelay(bool turnOn) {
   if (client.connected()) {
     client.publish(topic_state, heatOn ? "ON" : "OFF", true);
   }
+  delay(300); // Allow relay coil / 24VAC inductive switching transient to settle before next I2C read
 }
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
@@ -207,6 +237,8 @@ void setup() {
   dht.begin();
 #else
   Wire.begin(21, 22);
+  Wire.setClock(50000); // 50kHz for stronger noise immunity over jumper wires
+  Wire.setTimeOut(50);  // 50ms I2C timeout to prevent bus lockups
   if (!sht31.begin(0x44)) {
     Serial.println("[ERROR] SHT31 not found at 0x44! Check wiring or try 0x45.");
   }
@@ -254,42 +286,57 @@ void loop() {
     }
   }
 
-#if USE_WOKWI_DHT22
-  float tempF = dht.readTemperature(true);
-#else
-  float tempC = sht31.readTemperature();
-  float tempF = isnan(tempC) ? NAN : (tempC * 1.8f + 32.0f);
-#endif
+  float rawTempF = readTemperatureF();
+  bool currentReadValid = !isnan(rawTempF) && rawTempF >= 35.0f && rawTempF <= 105.0f;
 
-  bool sensorValid = !isnan(tempF) && tempF >= 35.0f && tempF <= 105.0f;
-  if (!sensorValid) {
-    if (lastFailsafeLog == 0 || millis() - lastFailsafeLog >= 10000) {
-      lastFailsafeLog = millis();
-      char debugMsg[64];
-      if (controlMode == "wall_only") {
-        Serial.println("[SENSOR] Invalid reading (ignored in wall_only mode)");
-        snprintf(debugMsg, sizeof(debugMsg), "SENSOR invalid (wall_only, tempF=%.1f)", tempF);
-      } else {
-        Serial.println("[FAILSAFE] Invalid sensor reading! Disabling ESP heat demand.");
-        snprintf(debugMsg, sizeof(debugMsg), "FAILSAFE invalid sensor (tempF=%.1f)", tempF);
-      }
+  if (currentReadValid) {
+    if (consecutiveSensorFails > 0 && client.connected() && !sensorInFailsafe) {
+      char glitchMsg[64];
+      snprintf(glitchMsg, sizeof(glitchMsg), "SENSOR transient glitch recovered (fails=%d)", consecutiveSensorFails);
+      client.publish(topic_debug, glitchMsg);
+    }
+    consecutiveSensorFails = 0;
+    lastGoodTempF = rawTempF;
+
+    if (sensorInFailsafe) {
+      sensorInFailsafe = false;
+      lastFailsafeLog = 0;
+      Serial.println("[SENSOR] Recovered from failsafe.");
       if (client.connected()) {
-        client.publish(topic_debug, debugMsg);
+        client.publish(topic_debug, "SENSOR recovered");
       }
     }
   } else {
-    if (lastFailsafeLog != 0 && client.connected()) {
-      client.publish(topic_debug, "SENSOR recovered");
+    consecutiveSensorFails++;
+    if (consecutiveSensorFails >= SENSOR_FAIL_THRESHOLD) {
+      sensorInFailsafe = true;
+      if (lastFailsafeLog == 0 || millis() - lastFailsafeLog >= 10000) {
+        lastFailsafeLog = millis();
+        char debugMsg[64];
+        if (controlMode == "wall_only") {
+          Serial.println("[SENSOR] Sustained invalid reading (ignored in wall_only mode)");
+          snprintf(debugMsg, sizeof(debugMsg), "SENSOR invalid (wall_only, fails=%d)", consecutiveSensorFails);
+        } else {
+          Serial.println("[FAILSAFE] Sustained invalid sensor! Disabling ESP heat demand.");
+          snprintf(debugMsg, sizeof(debugMsg), "FAILSAFE invalid sensor (fails=%d)", consecutiveSensorFails);
+        }
+        if (client.connected()) {
+          client.publish(topic_debug, debugMsg);
+        }
+      }
     }
-    lastFailsafeLog = 0;
   }
+
+  // Use last good temperature during brief transient glitches until failsafe threshold is reached
+  bool sensorUsable = !sensorInFailsafe && !isnan(lastGoodTempF);
+  float effectiveTempF = lastGoodTempF;
 
   // Compute ESP32 SHT31/DHT22 hysteresis demand
   bool espWantsHeat = false;
-  if (sensorValid) {
+  if (sensorUsable) {
     espWantsHeat = heatOn
-      ? (tempF < (targetTempF + HYSTERESIS))
-      : (tempF <= (targetTempF - HYSTERESIS));
+      ? (effectiveTempF < (targetTempF + HYSTERESIS))
+      : (effectiveTempF <= (targetTempF - HYSTERESIS));
   }
 
   // Determine desired heat state based on selected mode
@@ -302,8 +349,8 @@ void loop() {
     wantHeat = espWantsHeat || wallCalling;
   }
 
-  // Immediate shutoff if sensor fails while ESP is responsible for heat; otherwise obey anti-short-cycle
-  bool sensorFailsafeOff = !sensorValid && (controlMode != "wall_only") && !wantHeat && heatOn;
+  // Immediate shutoff only after sustained sensor failsafe; otherwise obey anti-short-cycle
+  bool sensorFailsafeOff = sensorInFailsafe && (controlMode != "wall_only") && !wantHeat && heatOn;
   bool canSwitch = !hasSwitched || (millis() - lastSwitchTime >= MIN_SWITCH_MS);
   if (wantHeat != heatOn && (sensorFailsafeOff || canSwitch)) {
     setRelay(wantHeat);
@@ -312,12 +359,12 @@ void loop() {
   // Publish telemetry every 10 seconds
   if (millis() - lastMqttPub >= 10000) {
     lastMqttPub = millis();
-    if (sensorValid) {
+    if (sensorUsable) {
       Serial.printf("Temp: %.1f F | Target: %.1f F | Mode: %s | Wall: %s | Heat: %s\n",
-                    tempF, targetTempF, controlMode.c_str(),
+                    effectiveTempF, targetTempF, controlMode.c_str(),
                     wallCalling ? "ON" : "OFF", heatOn ? "ON" : "OFF");
       if (client.connected()) {
-        client.publish(topic_temp, String(tempF, 1).c_str());
+        client.publish(topic_temp, String(effectiveTempF, 1).c_str());
       }
     } else {
       Serial.printf("Temp: INVALID | Target: %.1f F | Mode: %s | Wall: %s | Heat: %s\n",
